@@ -1,0 +1,75 @@
+# Builds the window-fix test vodka.exe (VODKA 0.7.1 + the window-cull barrier) on GitHub's runner, attests where it
+# came from, and publishes it as a pre-release. Runs on a push to this branch only.
+#
+# Check a downloaded copy with:  gh attestation verify vodka.exe -R TheDragonClaw-dev/vodka
+# The flags match VODKA's own release build (scripts/build-release.ps1): x86-64-v3, fat LTO, one codegen unit.
+name: Window fix test build
+
+on:
+  push:
+    branches: [vk/window-fix-build]
+
+permissions:
+  contents: write     # the pre-release
+  id-token: write     # the attestation's signing identity
+  attestations: write # the attestation itself
+
+concurrency:
+  group: window-fix-test-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TAG: window-fix-v0.7.1-test
+      EXE: target\x86_64-pc-windows-msvc\release\vodka.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build vodka.exe
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VODKA_BUILD_ID = "vk-window-fix-$($env:GITHUB_SHA.Substring(0, 12))"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:EXE))
+          if (-not $text.Contains("VODKA-BUILD-ID:$($env:VODKA_BUILD_ID);")) { throw 'build id missing from vodka.exe' }
+          Write-Host "build id $($env:VODKA_BUILD_ID)"
+
+      - name: Hash
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $env:EXE out\vodka.exe
+          $hash = (Get-FileHash out\vodka.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path out\SHA256SUMS.txt -Value "$hash  vodka.exe" -Encoding ascii
+          Write-Host "sha256 $hash"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/vodka.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-window-fix
+          path: out/
+
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notes = "Built by run $($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID) from $($env:GITHUB_SHA). Notes to follow."
+          gh release create $env:TAG out\vodka.exe out\SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title 'VODKA 0.7.1 window fix test (unofficial)' --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
